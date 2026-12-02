@@ -1,0 +1,130 @@
+// Contrato local entre os SDKs das aplicações (clientes) e o monitor-remote (servidor), no mesmo host.
+// Decisão e justificação: monitor-platform/docs/adr/0026-grpc-local-entre-sdk-e-remote.md.
+//
+// Regras que fazem parte do contrato, além dos tipos. Um SDK noutra linguagem implementa-as e prova-o com
+// a bateria de conformidade (monitor-platform/conformance):
+//   * Transporte: gRPC sem TLS sobre o socket Unix do remote (AGENT_SOCKET). O acesso é dado pelas
+//     permissões do socket (0660, dono e grupo do remote): não há chave.
+//   * Registo: o cliente chama Register uma vez e usa o instance_id devolvido em todas as outras chamadas.
+//     Se o remote estiver indisponível, o cliente não falha: tenta de novo em segundo plano.
+//   * Lease: o cliente chama Renew a cada lease_seconds. Sem renovação durante 3 leases, ou com o processo
+//     desaparecido, o remote dá a instância como perdida e reporta-a (app_lost). Close é a saída limpa.
+//   * Crash output: se o pedir, o cliente escreve o crash output do runtime (o panic e o stack trace) no
+//     ficheiro crash_output_path devolvido por Register, criado por ele com permissões 0600. O remote
+//     reporta-o como app_crash quando o processo morre.
+//   * Log, entrega exatamente uma vez: o cliente numera os registos de cada instância com sequence, a
+//     começar em 1 e sempre a crescer, e envia-os um de cada vez, por ordem. O remote aceita um sequence
+//     maior do que o último aceite e confirma como duplicate um que não seja maior. Reenviar um registo
+//     depois de um timeout é, por isso, seguro.
+//   * Indisponibilidade: o cliente guarda os registos que não conseguiu entregar numa fila limitada e
+//     reenvia-os, pela mesma ordem, quando o remote volta. Com a fila cheia, descarta primeiro os de menor
+//     severidade e, entre esses, os mais antigos.
+//   * Limites de um registo: aplicação até 200 bytes e ambiente até 100 (obrigatórios), mensagem
+//     obrigatória até 16 KiB, stack trace até 64 KiB, metadados num objeto JSON até 32 KiB, momento do erro
+//     nunca no futuro. Todo o texto em UTF-8. É o remote que os verifica.
+//   * Erros, por código gRPC:
+//       INVALID_ARGUMENT     pedido ou registo inválido (a mensagem diz porquê); não repetir
+//       NOT_FOUND            instância desconhecida ou já terminada; registar de novo
+//       UNAVAILABLE, DEADLINE_EXCEEDED, INTERNAL, RESOURCE_EXHAUSTED   transitório; guardar e repetir
+syntax = "proto3";
+
+package monitor.agent.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/ads-iscte-rg-ja/monitor-api/gen/go/monitor/agent/v1;agentv1";
+
+// AgentService é o agente do host (monitor-remote) visto pelos SDKs das aplicações.
+service AgentService {
+  // Register regista o processo como uma instância em execução de uma aplicação.
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  // Renew renova o lease de uma instância. Uma instância dada como perdida volta a estar em execução.
+  rpc Renew(RenewRequest) returns (RenewResponse);
+  // Log grava um erro da aplicação no buffer do agente, que o entrega ao central.
+  rpc Log(LogRequest) returns (LogResponse);
+  // Close termina a instância de forma limpa: nada é reportado.
+  rpc Close(CloseRequest) returns (CloseResponse);
+}
+
+// Process identifica o processo do cliente no host.
+message Process {
+  // PID do processo (> 0).
+  int32 pid = 1;
+  // Momento de arranque do processo em ticks desde o boot (campo 22 de /proc/<pid>/stat). Com o PID,
+  // distingue o processo de outro que reutilize o PID. Ausente fora do Linux.
+  optional int64 start_ticks = 2;
+  // Namespace de PIDs do processo (ex.: "pid:[4026531836]", de /proc/self/ns/pid). O remote só verifica
+  // o PID se o namespace for o seu. Ausente fora do Linux.
+  optional string pid_namespace = 3;
+}
+
+// Sdk identifica a biblioteca cliente, para o operador saber que aplicações têm de a atualizar.
+message Sdk {
+  // Linguagem ou nome da biblioteca, ex.: "go"; até 50 bytes.
+  string name = 1;
+  // Versão semântica da biblioteca, ex.: "0.3.0"; até 50 bytes.
+  string version = 2;
+}
+
+message RegisterRequest {
+  // Aplicação (até 200 bytes) e ambiente (até 100 bytes); obrigatórios.
+  string app_name = 1;
+  string environment = 2;
+  Process process = 3;
+  // Período de renovação do lease, em segundos, de 1 a 300.
+  int32 lease_seconds = 4;
+  Sdk sdk = 5;
+  // O cliente vai escrever o crash output do runtime no ficheiro devolvido.
+  bool crash_output = 6;
+}
+
+message RegisterResponse {
+  // Identificador da instância (> 0).
+  int64 instance_id = 1;
+  // Caminho absoluto, tal como o remote o vê, onde o cliente escreve o crash output; vazio se não foi
+  // pedido. Uma aplicação num contentor tem de ver o mesmo caminho (montar a pasta no mesmo sítio).
+  string crash_output_path = 2;
+}
+
+message RenewRequest {
+  int64 instance_id = 1;
+}
+
+message RenewResponse {}
+
+// Level é a severidade de um erro.
+enum Level {
+  LEVEL_UNSPECIFIED = 0;
+  LEVEL_INFO = 1;
+  LEVEL_WARN = 2;
+  LEVEL_ERROR = 3;
+  LEVEL_CRITICAL = 4;
+  LEVEL_PANIC = 5;
+}
+
+message LogRequest {
+  int64 instance_id = 1;
+  // Número do registo na instância: começa em 1 e cresce sempre (ver o comentário inicial).
+  int64 sequence = 2;
+  // Obrigatório (UNSPECIFIED é rejeitado).
+  Level level = 3;
+  // Obrigatória, até 16 KiB.
+  string message = 4;
+  // Opcional, até 64 KiB.
+  optional string stack_trace = 5;
+  // Objeto JSON opcional, até 32 KiB. Vazio = {}.
+  string metadata_json = 6;
+  // Momento do erro; nunca no futuro. Ausente = momento da receção.
+  google.protobuf.Timestamp created_at = 7;
+}
+
+message LogResponse {
+  // O registo já tinha sido aceite antes (um reenvio): não foi gravado de novo.
+  bool duplicate = 1;
+}
+
+message CloseRequest {
+  int64 instance_id = 1;
+}
+
+message CloseResponse {}

@@ -21,7 +21,8 @@
 //     severidade e, entre esses, os mais antigos.
 //   * Limites de um registo: aplicação até 200 bytes e ambiente até 100 (obrigatórios), mensagem
 //     obrigatória até 16 KiB, stack trace até 64 KiB, metadados num objeto JSON até 32 KiB, momento do erro
-//     nunca no futuro. Todo o texto em UTF-8. É o remote que os verifica.
+//     nunca no futuro. Todo o texto em UTF-8 e sem o carácter NUL; nos metadados, também sem \u0000, sem
+//     surrogates UTF-16 soltos e com números dentro do numeric do PostgreSQL. É o remote que os verifica.
 //   * Erros, por código gRPC:
 //       INVALID_ARGUMENT     pedido ou registo inválido (a mensagem diz porquê); não repetir
 //       NOT_FOUND            instância desconhecida ou já terminada; registar de novo

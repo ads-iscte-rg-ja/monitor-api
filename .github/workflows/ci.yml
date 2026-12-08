@@ -23,7 +23,8 @@ jobs:
     with:
       # Só há código gerado e constantes: o SonarQube Cloud não acrescenta nada aqui.
       sonar: false
-      lint-blocking: false
+      # true: as issues novas do lint bloqueiam o PR (TE1); aqui não há Sonar.
+      lint-blocking: true
     secrets: inherit
 
   contrato:
